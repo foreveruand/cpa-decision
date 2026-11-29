@@ -18,7 +18,7 @@ import (
 
 const (
 	pluginIdentifier = "decision"
-	pluginVersion    = "0.1.0"
+	pluginVersion    = "0.2.0"
 	// Schema 6 is the newest contract this plugin relies on; it keeps raw JSON
 	// bodies and does not opt into per-chunk stream interception at all.
 	pluginSchemaVersion uint32 = 6
@@ -35,13 +35,8 @@ type pluginConfig struct {
 	// Models maps the model id clients send to the upstream model id.
 	// An empty value forwards the client id unchanged.
 	Models map[string]string `yaml:"models"`
-	// Aliases adds or overrides family aliases (alias -> regexp over model ids;
-	// capture groups are version components). An empty pattern disables a default alias.
-	Aliases map[string]string `yaml:"aliases"`
-	// DisableDefaultAliases turns off the built-in opus/sonnet/haiku/fable/gpt-* aliases.
-	DisableDefaultAliases bool `yaml:"disable_default_aliases"`
-	// ProviderPreference breaks ties when several providers serve the same newest model.
-	ProviderPreference []string `yaml:"provider_preference"`
+	// Legacy keys from 0.1.x (aliases, disable_default_aliases, provider_preference)
+	// are not declared here; yaml.Unmarshal ignores unknown keys, so old configs still load.
 }
 
 var currentConfig atomic.Value
@@ -55,10 +50,9 @@ func loadedConfig() pluginConfig {
 
 func defaultConfig() pluginConfig {
 	return pluginConfig{
-		Enabled:            true,
-		UpstreamURL:        defaultUpstreamURL,
-		TimeoutSeconds:     30,
-		ProviderPreference: []string{"claude", "codex"},
+		Enabled:        true,
+		UpstreamURL:    defaultUpstreamURL,
+		TimeoutSeconds: 30,
 	}
 }
 
@@ -76,9 +70,6 @@ func decodeConfig(raw []byte) (pluginConfig, error) {
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
 	if cfg.TimeoutSeconds <= 0 {
 		cfg.TimeoutSeconds = 30
-	}
-	if _, err := compileAliases(cfg); err != nil {
-		return pluginConfig{}, err
 	}
 	return cfg, nil
 }
@@ -120,11 +111,6 @@ type registrationCapability struct {
 type rpcExecutorRequest struct {
 	pluginapi.ExecutorRequest
 	StreamID       string `json:"stream_id,omitempty"`
-	HostCallbackID string `json:"host_callback_id,omitempty"`
-}
-
-type rpcModelRouteRequest struct {
-	pluginapi.ModelRouteRequest
 	HostCallbackID string `json:"host_callback_id,omitempty"`
 }
 
@@ -179,9 +165,6 @@ func pluginRegistration() registration {
 				{Name: "api_key", Type: pluginapi.ConfigFieldTypeString, Description: "Upstream API key."},
 				{Name: "timeout_seconds", Type: pluginapi.ConfigFieldTypeInteger, Description: "Upstream request timeout."},
 				{Name: "models", Type: pluginapi.ConfigFieldTypeObject, Description: "Decision models: client id -> upstream id (empty = same)."},
-				{Name: "aliases", Type: pluginapi.ConfigFieldTypeObject, Description: "Family aliases: alias -> regexp; the newest registered model wins."},
-				{Name: "disable_default_aliases", Type: pluginapi.ConfigFieldTypeBoolean, Description: "Turn off the built-in opus/sonnet/haiku/fable/gpt-* aliases."},
-				{Name: "provider_preference", Type: pluginapi.ConfigFieldTypeArray, Description: "Provider order for ties (default claude, codex)."},
 			},
 		},
 		Capabilities: registrationCapability{
@@ -206,29 +189,119 @@ func isSystemOneBody(body []byte) bool {
 	return len(probe.Questions) > 0 && len(probe.Messages) == 0
 }
 
-func routeModel(raw []byte) ([]byte, error) {
-	var req rpcModelRouteRequest
+// routeKeys holds the only model.route fields needed to decide whether to look further.
+type routeKeys struct {
+	sourceFormat, requestedModel string
+	haveFormat, haveModel        bool
+}
+
+// scanRouteKeys streams the top-level object and stops as soon as SourceFormat and
+// RequestedModel are known. The host marshals pluginapi.ModelRouteRequest in field
+// order (both precede Body), so the request body is normally never even scanned.
+// Other values are skipped as json.RawMessage without being materialised as Go values.
+func scanRouteKeys(raw []byte) (routeKeys, error) {
+	var keys routeKeys
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return keys, err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return keys, fmt.Errorf("model.route request is not a JSON object")
+	}
+	for dec.More() {
+		tok, err = dec.Token()
+		if err != nil {
+			return keys, err
+		}
+		name, _ := tok.(string)
+		switch {
+		case strings.EqualFold(name, "SourceFormat"):
+			if err = dec.Decode(&keys.sourceFormat); err != nil {
+				return keys, err
+			}
+			keys.haveFormat = true
+		case strings.EqualFold(name, "RequestedModel"):
+			if err = dec.Decode(&keys.requestedModel); err != nil {
+				return keys, err
+			}
+			keys.haveModel = true
+		default:
+			var skip json.RawMessage
+			if err = dec.Decode(&skip); err != nil {
+				return keys, err
+			}
+		}
+		if keys.haveFormat && keys.haveModel {
+			return keys, nil
+		}
+	}
+	return keys, nil
+}
+
+// routeBody extracts the client body. pluginapi.ModelRouteRequest.Body is []byte, which
+// encoding/json carries as a base64 string; a raw JSON object is accepted as well.
+func routeBody(raw []byte) ([]byte, error) {
+	var req struct {
+		Body json.RawMessage `json:"Body"`
+	}
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
+	body := bytes.TrimSpace(req.Body)
+	if len(body) == 0 || body[0] != '"' {
+		return body, nil
+	}
+	var decoded []byte
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return nil, err
+	}
+	return decoded, nil
+}
+
+func notHandled() ([]byte, error) {
+	return okEnvelope(pluginapi.ModelRouteResponse{Handled: false})
+}
+
+// routeModel runs on every request the host serves, so the common "not ours" answer
+// must not decode the body: only the requested model and source format are read.
+func routeModel(raw []byte) ([]byte, error) {
 	cfg := loadedConfig()
-	if !cfg.Enabled {
-		return okEnvelope(pluginapi.ModelRouteResponse{Handled: false})
+	if !cfg.Enabled || len(cfg.Models) == 0 {
+		return notHandled()
 	}
-	if resp, ok := routeAlias(cfg, req.RequestedModel); ok {
-		return okEnvelope(resp)
+	keys, err := scanRouteKeys(raw)
+	if err != nil {
+		return nil, err
 	}
-	if !strings.EqualFold(strings.TrimSpace(req.SourceFormat), "openai") {
-		return okEnvelope(pluginapi.ModelRouteResponse{Handled: false})
+	if !strings.EqualFold(strings.TrimSpace(keys.sourceFormat), "openai") {
+		return notHandled()
 	}
-	if _, ok := cfg.upstreamModel(req.RequestedModel); !ok || !isSystemOneBody(req.Body) {
-		return okEnvelope(pluginapi.ModelRouteResponse{Handled: false})
+	if _, ok := cfg.upstreamModel(keys.requestedModel); !ok {
+		return notHandled()
+	}
+	body, err := routeBody(raw)
+	if err != nil {
+		return nil, err
+	}
+	if !isSystemOneBody(body) {
+		return notHandled()
 	}
 	return okEnvelope(pluginapi.ModelRouteResponse{
 		Handled:    true,
 		TargetKind: pluginapi.ModelRouteTargetSelf,
 		Reason:     "system_one_decision",
 	})
+}
+
+// safeHandle calls fn and converts a Go panic into an error so it never crosses the C boundary.
+func safeHandle(fn func(string, []byte) ([]byte, error), method string, request []byte) (raw []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			raw, err = nil, fmt.Errorf("plugin panic in %s: %v", method, r)
+		}
+	}()
+	return fn(method, request)
 }
 
 var httpClient = &http.Client{}

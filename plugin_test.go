@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -8,6 +9,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 func testConfig(url string) pluginConfig {
@@ -37,7 +40,7 @@ func TestRouteModelClaimsOnlyConfiguredSystemOneRequests(t *testing.T) {
 		want                      bool
 	}{
 		{"system one", "openai", "pplx-decider", systemOneBody, true},
-		{"identity alias", "openai", "typesafe/jev-1.14", systemOneBody, true},
+		{"identity model", "openai", "typesafe/jev-1.14", systemOneBody, true},
 		{"chat body for same model", "openai", "pplx-decider", `{"model":"pplx-decider","messages":[{"role":"user","content":"hi"}]}`, false},
 		{"unknown model", "openai", "gpt-6.2-sol", systemOneBody, false},
 		{"claude source", "claude", "pplx-decider", systemOneBody, false},
@@ -97,5 +100,82 @@ func TestForwardKeepsUpstreamStatusAndNeverSwitchesModel(t *testing.T) {
 	}
 	if _, status, err = forward(context.Background(), testConfig(srv.URL), "", []byte(strings.Replace(systemOneBody, "pplx-decider", "nope", 1))); err == nil || status != http.StatusNotFound {
 		t.Fatalf("unconfigured model: status=%d err=%v", status, err)
+	}
+}
+
+func handledOf(t *testing.T, out []byte) bool {
+	t.Helper()
+	var env struct {
+		OK     bool                   `json:"ok"`
+		Result struct{ Handled bool } `json:"result"`
+	}
+	if err := json.Unmarshal(out, &env); err != nil || !env.OK {
+		t.Fatalf("bad envelope %s: %v", out, err)
+	}
+	return env.Result.Handled
+}
+
+// bigUnparseableRoute builds a model.route request whose remainder after the routing
+// fields is 1 MiB of invalid JSON: answering it proves the body is never parsed.
+func bigUnparseableRoute(model string) []byte {
+	head := `{"Plugin":{"Name":"decision"},"PluginID":"decision","SourceFormat":"openai","RequestedModel":"` + model + `","Stream":false,"Body":`
+	return append([]byte(head), bytes.Repeat([]byte("{not json"), (1<<20)/9)...)
+}
+
+func TestRouteModelNonDecisionDoesNotParseBody(t *testing.T) {
+	currentConfig.Store(testConfig("http://unused"))
+	out, err := routeModel(bigUnparseableRoute("claude-opus-4-9"))
+	if err != nil {
+		t.Fatalf("non-decision request must not touch the body: %v", err)
+	}
+	if handledOf(t, out) {
+		t.Fatal("non-decision request claimed")
+	}
+}
+
+func TestRouteModelDecisionRequestFromHostShape(t *testing.T) {
+	currentConfig.Store(testConfig("http://unused"))
+	req := pluginapi.ModelRouteRequest{SourceFormat: "openai", RequestedModel: "pplx-decider", Body: []byte(systemOneBody), Headers: http.Header{"X": {"y"}}, Metadata: map[string]any{"k": "v"}}
+	raw, _ := json.Marshal(struct {
+		pluginapi.ModelRouteRequest
+		HostCallbackID string `json:"host_callback_id,omitempty"`
+	}{req, "cb-1"})
+	out, err := routeModel(raw)
+	if err != nil || !handledOf(t, out) {
+		t.Fatalf("decision request not claimed: %s %v", out, err)
+	}
+	req.Body = []byte(`{"model":"pplx-decider","messages":[{"role":"user","content":"hi"}]}`)
+	raw, _ = json.Marshal(req)
+	if out, err = routeModel(raw); err != nil || handledOf(t, out) {
+		t.Fatalf("chat with decision model name claimed: %s %v", out, err)
+	}
+}
+
+func TestLegacyAliasConfigKeysAccepted(t *testing.T) {
+	cfg, err := decodeConfig([]byte("enabled: true\napi_key: k\nprovider_preference: [claude, codex]\ndisable_default_aliases: true\naliases:\n  opus: '^claude-opus-(\\d+)$'\nmodels:\n  pplx-decider: ''\n"))
+	if err != nil {
+		t.Fatalf("legacy keys rejected: %v", err)
+	}
+	if _, ok := cfg.upstreamModel("pplx-decider"); !ok || cfg.APIKey != "k" {
+		t.Fatalf("config not loaded: %+v", cfg)
+	}
+}
+
+func TestSafeHandleRecoversPanic(t *testing.T) {
+	raw, err := safeHandle(func(string, []byte) ([]byte, error) { panic("boom") }, "model.route", nil)
+	if err == nil || raw != nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("panic not converted: raw=%s err=%v", raw, err)
+	}
+}
+
+func BenchmarkRouteModelNonDecision1MiB(b *testing.B) {
+	currentConfig.Store(testConfig("http://unused"))
+	raw := bigUnparseableRoute("claude-opus-4-9")
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := routeModel(raw); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
