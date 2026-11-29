@@ -4,7 +4,7 @@ plugins:
   configs:
     decision:
       store:
-        version: 0.1.0          # loads plugins/decision-v0.1.0.so
+        version: 0.2.0          # loads plugins/decision-v0.2.0.so
       enabled: true
       priority: 4
       # Any System One endpoint works: OpenRouter, TypeSafe, Workers AI, OpenCode, ...
@@ -18,14 +18,3 @@ plugins:
         pplx-decider-flash: perplexity/pplx-decider-flash-v1.3:free
         lingdt-decision-fast: antdigital/lingdt-decision-fast-1.0:free
         typesafe/jev-1.14: ""
-
-      # Built-in family aliases (opus, sonnet, haiku, fable, gpt-astra, gpt-sol,
-      # gpt-terra, gpt-luna) always resolve to the newest registered model.
-      # Add your own, override a default, or disable one with an empty pattern.
-      aliases:
-        gemma: '^gemma-(\d+)-(\d+)b-a4b-it$'
-        # fable: ""                 # disable the default fable alias
-      # disable_default_aliases: true
-
-      # Tie-break when several providers serve the same newest model.
-      provider_preference: [claude, codex]

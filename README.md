@@ -1,15 +1,11 @@
 # cpa-decision
 
-A native [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) v8 plugin that does two things:
-
-1. **Serves decision (classifier) models through CLIProxyAPI** using the standard
-   [System One](https://docs.typesafe.ai/api) protocol — the protocol of TypeSafe Jev,
-   Perplexity Decider, Cloudflare Clef and the other decision models on OpenRouter.
-   The upstream key stays on the proxy, clients use their ordinary CLIProxyAPI key,
-   and every call lands in CLIProxyAPI's normal usage statistics.
-2. **Resolves model family aliases** — `opus`, `sonnet`, `haiku`, `fable`, `gpt-astra`,
-   `gpt-sol`, `gpt-terra`, `gpt-luna` — to the newest model currently registered, so
-   clients never hard-code a version that will be retired.
+A native [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) v8 plugin that
+**serves decision (classifier) models through CLIProxyAPI** using the standard
+[System One](https://docs.typesafe.ai/api) protocol — the protocol of TypeSafe Jev,
+Perplexity Decider, Cloudflare Clef and the other decision models on OpenRouter.
+The upstream key stays on the proxy, clients use their ordinary CLIProxyAPI key,
+and every call lands in CLIProxyAPI's normal usage statistics.
 
 Free software under the [MIT license](LICENSE): use it, change it and redistribute it,
 commercially or not, without asking.
@@ -40,6 +36,8 @@ Behaviour worth knowing:
 
 - Only requests whose model is listed under `models` **and** whose body carries
   `questions` (and no `messages`) are claimed. Chat requests are never touched.
+- The router runs on every request, so it reads only the requested model and source
+  format; the body is inspected only for a configured decision model on the OpenAI format.
 - The response body is passed through unchanged. Its `usage.input_tokens` /
   `output_tokens` are read by CLIProxyAPI's usage parser; failures are recorded too.
 - Upstream errors keep their HTTP status (403, 429, ...). The plugin **never fails over
@@ -49,28 +47,6 @@ Behaviour worth knowing:
 Clients that speak System One with a configurable base URL (for example Pi's built-in
 `typesafe-system-one` API) work unchanged once the edge rewrite exists. Without it,
 send the System One body to `/v1/chat/completions` directly.
-
-## How aliases resolve
-
-On a request for an alias the plugin reads the registered models of all credentials
-(`host.auth.models`, cached for one minute), keeps the ids matching the alias pattern,
-and picks the highest version. Patterns are anchored, so variants such as
-`claude-opus-5-5-thinking` or `gpt-6.2-sol-mini` never shadow the base model. On equal
-versions `provider_preference` decides. The request is then routed through the normal
-provider path — priorities, session affinity and quota handling all still apply.
-
-| Alias | Pattern | Example result |
-|---|---|---|
-| `opus` | `^claude-opus-(\d+)(?:-(\d+))?$` | `claude-opus-5-5` |
-| `sonnet` | `^claude-sonnet-(\d+)(?:-(\d+))?$` | `claude-sonnet-5-5` |
-| `haiku` | `^claude-haiku-(\d+)(?:-(\d+))?$` | `claude-haiku-5-5` |
-| `fable` | `^claude-fable-(\d+)(?:-(\d+))?$` | `claude-fable-5-2` |
-| `gpt-astra` | `^gpt-(\d+)(?:\.(\d+))?-astra$` | `gpt-6.2-astra` |
-| `gpt-sol` | `^gpt-(\d+)(?:\.(\d+))?-sol$` | `gpt-6.2-sol` |
-| `gpt-terra` | `^gpt-(\d+)(?:\.(\d+))?-terra$` | `gpt-6.1-terra` |
-| `gpt-luna` | `^gpt-(\d+)(?:\.(\d+))?-luna$` | `gpt-6-luna` |
-
-Aliases are matched case-insensitively. A concrete model id is never treated as an alias.
 
 ## Configuration
 
@@ -84,15 +60,15 @@ See [`config.example.yaml`](config.example.yaml). All fields live under
 | `api_key` | — | Upstream key |
 | `timeout_seconds` | `30` | Upstream timeout |
 | `models` | — | Decision models: client id → upstream id (`""` = same) |
-| `aliases` | built-ins | Extra or overriding aliases; an empty pattern disables one |
-| `disable_default_aliases` | `false` | Drop all built-in aliases |
-| `provider_preference` | `[claude, codex]` | Tie-break between providers |
+
+The 0.1.x keys `aliases`, `disable_default_aliases` and `provider_preference` are no
+longer used; they are ignored if still present, so existing configs keep loading.
 
 ## Build and install
 
 ```sh
 make build          # vet + tests + decision.so (cgo, Debian toolchain in Docker)
-cp decision.so /path/to/CLIProxyAPI/plugins/decision-v0.1.0.so
+cp decision.so /path/to/CLIProxyAPI/plugins/decision-v0.2.0.so
 ```
 
 Then add the `decision` block to `config.yaml`. A new plugin is loaded on the config
@@ -123,5 +99,9 @@ standard, complex, review). Results on 2026-11-29, OpenRouter free tier:
 
 ## Compatibility
 
-Built against CLIProxyAPI `v8.1.8`, plugin schema 6, C ABI 1. The plugin uses the
-`model_router` and `executor` capabilities and the `host.auth.models` callback.
+Version 0.2.0. Built against CLIProxyAPI `v8.1.8`, plugin schema 6, C ABI 1. The plugin
+uses the `model_router` and `executor` capabilities and makes no host callbacks.
+
+0.2.0 removes the model family aliases (`opus`, `sonnet`, `gpt-sol`, ...) that 0.1.0
+resolved; they moved to the pi-bridge plugin. Install that plugin before upgrading if
+clients still send alias names.
