@@ -34,30 +34,12 @@ extern int cliproxyPluginCall(char*, uint8_t*, size_t, cliproxy_buffer*);
 extern void cliproxyPluginFree(void*, size_t);
 extern void cliproxyPluginShutdown(void);
 
-static const cliproxy_host_api* stored_host;
-
-static void store_host_api(const cliproxy_host_api* host) {
-	stored_host = host;
-}
-
-static int call_host_api(const char* method, const uint8_t* request, size_t request_len, cliproxy_buffer* response) {
-	if (stored_host == NULL || stored_host->call == NULL) {
-		return 1;
-	}
-	return stored_host->call(stored_host->host_ctx, method, request, request_len, response);
-}
-
-static void free_host_buffer(void* ptr, size_t len) {
-	if (stored_host != NULL && stored_host->free_buffer != NULL && ptr != NULL) {
-		stored_host->free_buffer(ptr, len);
-	}
-}
 */
 import "C"
 
 import (
 	"encoding/json"
-	"fmt"
+	"math"
 	"unsafe"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -70,7 +52,7 @@ func cliproxy_plugin_init(host *C.cliproxy_host_api, plugin *C.cliproxy_plugin_a
 	if plugin == nil {
 		return 1
 	}
-	C.store_host_api(host)
+	_ = host // the plugin makes no host callbacks
 	plugin.abi_version = C.uint32_t(pluginabi.ABIVersion)
 	plugin.call = C.cliproxy_plugin_call_fn(C.cliproxyPluginCall)
 	plugin.free_buffer = C.cliproxy_plugin_free_fn(C.cliproxyPluginFree)
@@ -88,11 +70,15 @@ func cliproxyPluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t,
 		writeResponse(response, errorEnvelope("invalid_method", "method is required"))
 		return 1
 	}
+	if uint64(requestLen) > math.MaxInt32 {
+		writeResponse(response, errorEnvelope("request_too_large", "request exceeds 2 GiB"))
+		return 1
+	}
 	var requestBytes []byte
 	if request != nil && requestLen > 0 {
 		requestBytes = C.GoBytes(unsafe.Pointer(request), C.int(requestLen))
 	}
-	raw, errHandle := handleMethod(C.GoString(method), requestBytes)
+	raw, errHandle := safeHandle(handleMethod, C.GoString(method), requestBytes)
 	if errHandle != nil {
 		writeResponse(response, errorEnvelope("plugin_error", errHandle.Error()))
 		return 1
@@ -145,46 +131,4 @@ func writeResponse(response *C.cliproxy_buffer, raw []byte) {
 	}
 	response.ptr = ptr
 	response.len = C.size_t(len(raw))
-}
-
-// callHost invokes a host callback such as host.auth.models and returns its result payload.
-func callHost(method string, payload any) (json.RawMessage, error) {
-	rawPayload, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("marshal host callback %s: %w", method, err)
-	}
-	cMethod := C.CString(method)
-	defer C.free(unsafe.Pointer(cMethod))
-	var response C.cliproxy_buffer
-	var requestPtr *C.uint8_t
-	if len(rawPayload) > 0 {
-		cPayload := C.CBytes(rawPayload)
-		if cPayload == nil {
-			return nil, fmt.Errorf("allocate host callback %s", method)
-		}
-		defer C.free(cPayload)
-		requestPtr = (*C.uint8_t)(cPayload)
-	}
-	code := C.call_host_api(cMethod, requestPtr, C.size_t(len(rawPayload)), &response)
-	var rawResponse []byte
-	if response.ptr != nil && response.len > 0 {
-		rawResponse = C.GoBytes(response.ptr, C.int(response.len))
-	}
-	if response.ptr != nil {
-		C.free_host_buffer(response.ptr, response.len)
-	}
-	if len(rawResponse) == 0 {
-		return nil, fmt.Errorf("host callback %s returned no response, code=%d", method, int(code))
-	}
-	var env envelope
-	if err := json.Unmarshal(rawResponse, &env); err != nil {
-		return nil, fmt.Errorf("decode host envelope %s: %w", method, err)
-	}
-	if !env.OK {
-		if env.Error != nil {
-			return nil, fmt.Errorf("%s: %s", env.Error.Code, env.Error.Message)
-		}
-		return nil, fmt.Errorf("host callback %s failed", method)
-	}
-	return env.Result, nil
 }
