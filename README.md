@@ -64,7 +64,28 @@ See [`config.example.yaml`](config.example.yaml). All fields live under
 The 0.1.x keys `aliases`, `disable_default_aliases` and `provider_preference` are no
 longer used; they are ignored if still present, so existing configs keep loading.
 
-## Build and install
+## Install
+
+Release builds target Linux amd64. Run this from the CLIProxyAPI directory (the one
+containing `config.yaml` and `plugins/`):
+
+```sh
+curl -LsSf https://raw.githubusercontent.com/foreveruand/cpa-decision/main/install.sh | sh
+```
+
+The script downloads the latest release, verifies its SHA-256, and installs
+`plugins/decision-v<version>.so`. Set the same version in the plugin config (or remove
+the pin), then restart CLIProxyAPI:
+
+```yaml
+plugins:
+  configs:
+    decision:
+      store:
+        version: 0.2.0   # must match the installed decision-v<version>.so
+```
+
+## Build from source
 
 ```sh
 make build          # vet + tests + decision.so (cgo, Debian toolchain in Docker)
