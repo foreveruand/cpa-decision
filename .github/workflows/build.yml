@@ -1,0 +1,77 @@
+# Build the cpa-decision plugin (.so) with GitHub Actions.
+#
+# The job runs in the golang container so the library links against the same
+# Debian glibc family as the eceasy/cli-proxy-api image. The image tag is
+# pinned to bookworm to keep that baseline from drifting.
+#
+# Triggers:
+# - push to main / PR: vet + test + build, .so uploaded as an artifact
+# - tag v*: same, plus a GitHub Release with decision-vX.Y.Z.so + .sha256
+#   (the file name matches the `store.version` CPA loads, e.g. v0.2.0
+#   -> plugins/decision-v0.2.0.so)
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write # releases on tags
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: golang:1.26-bookworm
+    env:
+      GOTOOLCHAIN: auto
+      CGO_ENABLED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test -count=1 -v ./...
+
+      - name: Build plugin (.so)
+        run: |
+          go build -buildvcs=false -buildmode=c-shared -trimpath -ldflags="-s -w" -o decision.so .
+          rm -f decision.h
+          ls -lh decision.so
+
+      - name: Name the artifact
+        id: name
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            SO="decision-${GITHUB_REF_NAME}.so"
+          else
+            SO="decision-${GITHUB_SHA::7}.so"
+          fi
+          cp decision.so "${SO}"
+          sha256sum "${SO}" > "${SO}.sha256"
+          echo "so=${SO}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.name.outputs.so }}
+          path: |
+            ${{ steps.name.outputs.so }}
+            ${{ steps.name.outputs.so }}.sha256
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            ${{ steps.name.outputs.so }}
+            ${{ steps.name.outputs.so }}.sha256
+          generate_release_notes: true
