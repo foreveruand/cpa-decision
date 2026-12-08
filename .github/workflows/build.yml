@@ -7,8 +7,8 @@
 # Triggers:
 # - push to main / PR: vet + test + build, .so uploaded as an artifact
 # - tag v*: same, plus a GitHub Release with decision-vX.Y.Z.so + .sha256
-#   (the file name matches the `store.version` CPA loads, e.g. v0.2.0
-#   -> plugins/decision-v0.2.0.so)
+#   (the file name matches the `store.version` CPA loads, e.g. v0.3.0
+#   -> plugins/decision-v0.3.0.so)
 name: build
 
 on:

@@ -18,76 +18,119 @@ import (
 
 const (
 	pluginIdentifier = "decision"
-	pluginVersion    = "0.2.0"
-	// Schema 6 is the newest contract this plugin relies on; it keeps raw JSON
-	// bodies and does not opt into per-chunk stream interception at all.
-	pluginSchemaVersion uint32 = 6
+	pluginVersion    = "0.3.0"
+	// Schema 9 is the first version that accepts ModelRegistrationResponse.Registrations,
+	// which is how this plugin publishes models under several providers.
+	pluginSchemaVersion uint32 = 9
 	defaultUpstreamURL         = "https://openrouter.ai/api/v1/systemone"
 	maxResponseBytes           = 4 << 20
 )
 
 // pluginConfig is the plugins.configs.decision block of config.yaml.
 type pluginConfig struct {
-	Enabled        bool   `yaml:"enabled"`
-	UpstreamURL    string `yaml:"upstream_url"`
-	APIKey         string `yaml:"api_key"`
-	TimeoutSeconds int    `yaml:"timeout_seconds"`
-	// Models maps the model id clients send to the upstream model id.
-	// An empty value forwards the client id unchanged.
-	Models map[string]string `yaml:"models"`
-	// Legacy keys from 0.1.x (aliases, disable_default_aliases, provider_preference)
-	// are not declared here; yaml.Unmarshal ignores unknown keys, so old configs still load.
+	Enabled bool `yaml:"enabled"`
+	// Store points the plugin at its own state file (persisted by the management page).
+	Store struct {
+		Version string `yaml:"version"`
+		File    string `yaml:"file"`
+	} `yaml:"store"`
+	// Priority is the host's plugin priority; the plugin ignores it.
+	Priority int `yaml:"priority"`
+	// ConfigRevision is a page-maintained counter. Saving the store bumps it so the
+	// host rewrites config.yaml and reloads, which re-runs model.register. The value
+	// itself is meaningless to the plugin.
+	ConfigRevision int64 `yaml:"config_revision"`
 }
 
-var currentConfig atomic.Value
+// legacyConfig is the 0.2.x shape. It is still read so an existing config.yaml
+// seeds the store on first start instead of losing its models.
+type legacyConfig struct {
+	UpstreamURL    string            `yaml:"upstream_url"`
+	APIKey         string            `yaml:"api_key"`
+	TimeoutSeconds int               `yaml:"timeout_seconds"`
+	Models         map[string]string `yaml:"models"`
+}
+
+const legacyProviderID = "default"
+
+// seedDocument turns the 0.2.x flat config into an equivalent store document.
+func seedDocument(legacy legacyConfig) configDocument {
+	doc := defaultDocument()
+	if len(legacy.Models) == 0 {
+		return doc
+	}
+	baseURL := strings.TrimSpace(legacy.UpstreamURL)
+	if baseURL == "" {
+		baseURL = defaultUpstreamURL
+	}
+	timeout := legacy.TimeoutSeconds
+	if timeout <= 0 {
+		timeout = 30
+	}
+	doc.Providers = []providerConfig{{
+		ID:             legacyProviderID,
+		BaseURL:        baseURL,
+		APIKey:         strings.TrimSpace(legacy.APIKey),
+		TimeoutSeconds: timeout,
+	}}
+	// Sort for deterministic output; map iteration order is random.
+	ids := make([]string, 0, len(legacy.Models))
+	for id := range legacy.Models {
+		ids = append(ids, id)
+	}
+	sortStrings(ids)
+	for _, id := range ids {
+		if strings.TrimSpace(id) == "" {
+			continue
+		}
+		doc.Models = append(doc.Models, modelConfig{
+			ID:         id,
+			Provider:   legacyProviderID,
+			UpstreamID: strings.TrimSpace(legacy.Models[id]),
+		})
+	}
+	return doc
+}
+
+func sortStrings(items []string) {
+	for i := 1; i < len(items); i++ {
+		for j := i; j > 0 && items[j] < items[j-1]; j-- {
+			items[j], items[j-1] = items[j-1], items[j]
+		}
+	}
+}
+
+var (
+	currentConfig atomic.Value // pluginConfig
+	currentStore  atomic.Pointer[store]
+)
 
 func loadedConfig() pluginConfig {
 	if cfg, ok := currentConfig.Load().(pluginConfig); ok {
 		return cfg
 	}
-	return defaultConfig()
+	return pluginConfig{Enabled: true}
 }
 
-func defaultConfig() pluginConfig {
-	return pluginConfig{
-		Enabled:        true,
-		UpstreamURL:    defaultUpstreamURL,
-		TimeoutSeconds: 30,
+func loadedStore() *store {
+	if s := currentStore.Load(); s != nil {
+		return s
 	}
+	return nil
 }
 
-func decodeConfig(raw []byte) (pluginConfig, error) {
-	cfg := defaultConfig()
-	if len(bytes.TrimSpace(raw)) > 0 {
-		if err := yaml.Unmarshal(raw, &cfg); err != nil {
-			return pluginConfig{}, err
-		}
-	}
-	cfg.UpstreamURL = strings.TrimSpace(cfg.UpstreamURL)
-	if cfg.UpstreamURL == "" {
-		cfg.UpstreamURL = defaultUpstreamURL
-	}
-	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
-	if cfg.TimeoutSeconds <= 0 {
-		cfg.TimeoutSeconds = 30
-	}
-	return cfg, nil
+// routingEnabled combines the operator switch in config.yaml with the runtime switch
+// in the store. config.yaml can always stop the plugin; the page can pause it too.
+func routingEnabled(cfg pluginConfig, doc configDocument) bool {
+	return cfg.Enabled && doc.Enabled
 }
 
-// upstreamModel resolves a client model id; ok is false for models this plugin does not serve.
-func (c pluginConfig) upstreamModel(model string) (string, bool) {
-	model = strings.TrimSpace(model)
-	if model == "" || c.Models == nil {
-		return "", false
+// activeDocument is the live provider/model configuration.
+func activeDocument() configDocument {
+	if s := loadedStore(); s != nil {
+		return s.snapshot()
 	}
-	target, ok := c.Models[model]
-	if !ok {
-		return "", false
-	}
-	if strings.TrimSpace(target) == "" {
-		target = model
-	}
-	return strings.TrimSpace(target), true
+	return defaultDocument()
 }
 
 type lifecycleRequest struct {
@@ -101,6 +144,8 @@ type registration struct {
 }
 
 type registrationCapability struct {
+	ModelRegistrar        bool     `json:"model_registrar"`
+	ManagementAPI         bool     `json:"management_api"`
 	ModelRouter           bool     `json:"model_router"`
 	Executor              bool     `json:"executor"`
 	ExecutorModelScope    string   `json:"executor_model_scope"`
@@ -121,6 +166,8 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 			return nil, err
 		}
 		return okEnvelope(pluginRegistration())
+	case pluginabi.MethodModelRegister:
+		return registerModels(request)
 	case pluginabi.MethodModelRoute:
 		return routeModel(request)
 	case pluginabi.MethodExecutorIdentifier:
@@ -131,6 +178,10 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return errorEnvelope("stream_unsupported", "decision models do not stream; send the request without stream:true"), nil
 	case pluginabi.MethodExecutorCountTokens:
 		return okEnvelope(pluginapi.ExecutorResponse{Payload: []byte(`{"input_tokens":0}`)})
+	case pluginabi.MethodManagementRegister:
+		return registerManagement(request)
+	case pluginabi.MethodManagementHandle:
+		return handleManagement(request)
 	default:
 		return errorEnvelope("unknown_method", "unknown method: "+method), nil
 	}
@@ -143,12 +194,35 @@ func configure(raw []byte) error {
 			return err
 		}
 	}
-	cfg, err := decodeConfig(req.ConfigYAML)
+	cfg, legacy, err := decodeConfig(req.ConfigYAML)
 	if err != nil {
 		return err
 	}
 	currentConfig.Store(cfg)
+	if loadedStore() == nil {
+		currentStore.CompareAndSwap(nil, newStore())
+	}
+	if err := loadedStore().configure(cfg.Store.File, seedDocument(legacy)); err != nil {
+		return err
+	}
 	return nil
+}
+
+// decodeConfig reads the host block plus the legacy 0.2.x keys. Known fields are
+// enforced so a typo is reported instead of silently ignored.
+func decodeConfig(raw []byte) (pluginConfig, legacyConfig, error) {
+	combined := struct {
+		pluginConfig `yaml:",inline"`
+		legacyConfig `yaml:",inline"`
+	}{pluginConfig: pluginConfig{Enabled: true}}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		decoder := yaml.NewDecoder(bytes.NewReader(raw))
+		decoder.KnownFields(true)
+		if err := decoder.Decode(&combined); err != nil {
+			return pluginConfig{}, legacyConfig{}, fmt.Errorf("parse plugin configuration: %w", err)
+		}
+	}
+	return combined.pluginConfig, combined.legacyConfig, nil
 }
 
 func pluginRegistration() registration {
@@ -161,13 +235,17 @@ func pluginRegistration() registration {
 			GitHubRepository: "https://github.com/abix5/cpa-decision",
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "enabled", Type: pluginapi.ConfigFieldTypeBoolean, Description: "Serve System One decision models."},
-				{Name: "upstream_url", Type: pluginapi.ConfigFieldTypeString, Description: "System One endpoint (default OpenRouter /api/v1/systemone)."},
-				{Name: "api_key", Type: pluginapi.ConfigFieldTypeString, Description: "Upstream API key."},
-				{Name: "timeout_seconds", Type: pluginapi.ConfigFieldTypeInteger, Description: "Upstream request timeout."},
-				{Name: "models", Type: pluginapi.ConfigFieldTypeObject, Description: "Decision models: client id -> upstream id (empty = same)."},
+				{Name: "store", Type: pluginapi.ConfigFieldTypeObject, Description: "Plugin-owned state: version pins the .so; file overrides the store path (default plugins/cpa-decision-state.json)."},
+				{Name: "config_revision", Type: pluginapi.ConfigFieldTypeInteger, Description: "Bumped by the management page so a store save reloads the host and rebuilds the model catalog."},
+				{Name: "upstream_url", Type: pluginapi.ConfigFieldTypeString, Description: "Legacy 0.2.x endpoint; seeds the default provider when no store exists yet."},
+				{Name: "api_key", Type: pluginapi.ConfigFieldTypeString, Description: "Legacy 0.2.x upstream key; seeds the default provider."},
+				{Name: "timeout_seconds", Type: pluginapi.ConfigFieldTypeInteger, Description: "Legacy 0.2.x timeout; seeds the default provider."},
+				{Name: "models", Type: pluginapi.ConfigFieldTypeObject, Description: "Legacy 0.2.x decision models; seeds the store on first start."},
 			},
 		},
 		Capabilities: registrationCapability{
+			ModelRegistrar:        true,
+			ManagementAPI:         true,
 			ModelRouter:           true,
 			Executor:              true,
 			ExecutorModelScope:    string(pluginapi.ExecutorModelScopeStatic),
@@ -175,6 +253,90 @@ func pluginRegistration() registration {
 			ExecutorOutputFormats: []string{"openai"},
 		},
 	}
+}
+
+// registerModels publishes every configured model once, under the provider that would
+// serve it. Aliases are deliberately not registered: they are routing names, not
+// catalog entries. When a model is declared on several providers the highest-priority
+// keyed provider owns the catalog entry, so the catalog matches execution.
+func registerModels(raw []byte) ([]byte, error) {
+	var req pluginapi.ModelRegistrationRequest
+	if len(bytes.TrimSpace(raw)) > 0 {
+		_ = json.Unmarshal(raw, &req)
+	}
+	doc := activeDocument()
+	if !routingEnabled(loadedConfig(), doc) {
+		doc.Models = nil
+	}
+
+	// Group in provider-priority order so the output is stable.
+	byProvider := make(map[string][]pluginapi.ModelInfo)
+	order := make([]string, 0, len(doc.Providers))
+	seenID := make(map[string]struct{}, len(doc.Models))
+	for _, m := range doc.Models {
+		if _, dup := seenID[m.ID]; dup {
+			continue
+		}
+		owner, ok := catalogProvider(doc, m)
+		if !ok {
+			// No keyed provider can serve it: still advertise it under its declared
+			// provider so the model stays visible in /v1/models.
+			owner = m.Provider
+		}
+		seenID[m.ID] = struct{}{}
+		if _, exists := byProvider[owner]; !exists {
+			order = append(order, owner)
+		}
+		byProvider[owner] = append(byProvider[owner], modelInfo(m, doc))
+	}
+
+	response := pluginapi.ModelRegistrationResponse{Provider: pluginIdentifier}
+	if !req.MultiProviderModels {
+		for _, owner := range order {
+			response.Models = append(response.Models, byProvider[owner]...)
+		}
+		return okEnvelope(response)
+	}
+	for _, owner := range order {
+		response.Registrations = append(response.Registrations, pluginapi.ProviderModels{
+			Provider: owner,
+			Models:   byProvider[owner],
+		})
+	}
+	return okEnvelope(response)
+}
+
+// catalogProvider returns the provider that will actually serve a model, which is the
+// highest-priority keyed provider when the model is declared on several.
+func catalogProvider(doc configDocument, model modelConfig) (string, bool) {
+	if p, _, ok := pickProvider(doc, model); ok {
+		return p.ID, true
+	}
+	return "", false
+}
+
+func modelInfo(m modelConfig, doc configDocument) pluginapi.ModelInfo {
+	ownedBy := m.Provider
+	if p, ok := doc.provider(m.Provider); ok && p.ID != "" {
+		ownedBy = p.ID
+	}
+	return pluginapi.ModelInfo{
+		ID:                         m.ID,
+		Object:                     "model",
+		OwnedBy:                    ownedBy,
+		Type:                       "decision",
+		Name:                       upstreamID(m),
+		SupportedGenerationMethods: []string{"chat.completions"},
+		SupportedInputModalities:   []string{"text"},
+		SupportedOutputModalities:  []string{"text"},
+	}
+}
+
+func upstreamID(m modelConfig) string {
+	if strings.TrimSpace(m.UpstreamID) == "" {
+		return m.ID
+	}
+	return strings.TrimSpace(m.UpstreamID)
 }
 
 // isSystemOneBody reports whether body is a System One request rather than a chat request.
@@ -198,7 +360,6 @@ type routeKeys struct {
 // scanRouteKeys streams the top-level object and stops as soon as SourceFormat and
 // RequestedModel are known. The host marshals pluginapi.ModelRouteRequest in field
 // order (both precede Body), so the request body is normally never even scanned.
-// Other values are skipped as json.RawMessage without being materialised as Go values.
 func scanRouteKeys(raw []byte) (routeKeys, error) {
 	var keys routeKeys
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -267,7 +428,8 @@ func notHandled() ([]byte, error) {
 // must not decode the body: only the requested model and source format are read.
 func routeModel(raw []byte) ([]byte, error) {
 	cfg := loadedConfig()
-	if !cfg.Enabled || len(cfg.Models) == 0 {
+	doc := activeDocument()
+	if !routingEnabled(cfg, doc) {
 		return notHandled()
 	}
 	keys, err := scanRouteKeys(raw)
@@ -277,7 +439,7 @@ func routeModel(raw []byte) ([]byte, error) {
 	if !strings.EqualFold(strings.TrimSpace(keys.sourceFormat), "openai") {
 		return notHandled()
 	}
-	if _, ok := cfg.upstreamModel(keys.requestedModel); !ok {
+	if _, ok := activeDocument().resolve(keys.requestedModel); !ok {
 		return notHandled()
 	}
 	body, err := routeBody(raw)
@@ -312,11 +474,15 @@ func execute(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	cfg := loadedConfig()
+	doc := activeDocument()
+	if !routingEnabled(cfg, doc) {
+		return errorEnvelopeStatus("disabled", "decision plugin is disabled", http.StatusServiceUnavailable), nil
+	}
 	body := req.OriginalRequest
 	if len(body) == 0 {
 		body = req.Payload
 	}
-	payload, status, err := forward(context.Background(), cfg, req.Model, body)
+	payload, status, err := forward(context.Background(), doc, req.Model, body)
 	if err != nil {
 		return errorEnvelopeStatus("upstream_error", err.Error(), status), nil
 	}
@@ -328,7 +494,7 @@ func execute(raw []byte) ([]byte, error) {
 
 // forward sends the System One body upstream with the model id rewritten.
 // It never falls back to another model: decisions must stay attributable.
-func forward(ctx context.Context, cfg pluginConfig, requestedModel string, body []byte) ([]byte, int, error) {
+func forward(ctx context.Context, doc configDocument, requestedModel string, body []byte) ([]byte, int, error) {
 	var request map[string]json.RawMessage
 	if err := json.Unmarshal(body, &request); err != nil {
 		return nil, http.StatusBadRequest, fmt.Errorf("invalid System One request: %w", err)
@@ -340,14 +506,15 @@ func forward(ctx context.Context, cfg pluginConfig, requestedModel string, body 
 			clientModel = m
 		}
 	}
-	upstream, ok := cfg.upstreamModel(clientModel)
+	model, ok := doc.resolve(clientModel)
 	if !ok {
 		return nil, http.StatusNotFound, fmt.Errorf("decision model %q is not configured", clientModel)
 	}
-	if cfg.APIKey == "" {
-		return nil, http.StatusServiceUnavailable, fmt.Errorf("decision plugin has no api_key configured")
+	provider, model, ok := pickProvider(doc, model)
+	if !ok {
+		return nil, http.StatusServiceUnavailable, fmt.Errorf("decision model %q has no usable provider", clientModel)
 	}
-	modelJSON, _ := json.Marshal(upstream)
+	modelJSON, _ := json.Marshal(upstreamID(model))
 	request["model"] = modelJSON
 	delete(request, "stream")
 	outBody, err := json.Marshal(request)
@@ -355,14 +522,18 @@ func forward(ctx context.Context, cfg pluginConfig, requestedModel string, body 
 		return nil, http.StatusInternalServerError, err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutSeconds)*time.Second)
+	timeout := time.Duration(provider.TimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.UpstreamURL, bytes.NewReader(outBody))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, provider.BaseURL, bytes.NewReader(outBody))
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	httpReq.Header.Set("Authorization", "Bearer "+provider.APIKey)
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
 		return nil, http.StatusBadGateway, fmt.Errorf("decision upstream request failed: %w", err)
@@ -383,6 +554,28 @@ func forward(ctx context.Context, cfg pluginConfig, requestedModel string, body 
 		return nil, resp.StatusCode, fmt.Errorf("decision upstream returned %d: %s", resp.StatusCode, msg)
 	}
 	return respBody, http.StatusOK, nil
+}
+
+// pickProvider returns the provider that serves a model together with the model
+// declaration for that provider (declarations may differ in upstream_id). A model id
+// may be declared on several providers: the highest-priority provider that has an API
+// key wins, so a provider can be pre-configured and an unkeyed one is skipped.
+// This is not model failover: every candidate serves the same model id.
+func pickProvider(doc configDocument, model modelConfig) (providerConfig, modelConfig, bool) {
+	for _, candidate := range doc.candidates(model.ID) {
+		p, ok := doc.provider(candidate.Provider)
+		if !ok || p.APIKey == "" {
+			continue
+		}
+		return p, candidate, true
+	}
+	return providerConfig{}, modelConfig{}, false
+}
+
+// providerFor returns the provider a model declares, when one is stored, even if it
+// has no API key yet. The catalog uses it so a saved model is still advertised.
+func providerFor(doc configDocument, model modelConfig) (providerConfig, bool) {
+	return doc.provider(model.Provider)
 }
 
 type statusEnvelopeError struct {

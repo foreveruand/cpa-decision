@@ -4,15 +4,48 @@ plugins:
   configs:
     decision:
       store:
-        version: 0.2.0          # loads plugins/decision-v0.2.0.so
+        version: 0.3.0          # loads plugins/decision-v0.3.0.so
+        # file: plugins/cpa-decision-state.json   # optional; default is shown
       enabled: true
       priority: 4
-      # Any System One endpoint works: OpenRouter, TypeSafe, Workers AI, OpenCode, ...
-      upstream_url: https://openrouter.ai/api/v1/systemone
-      api_key: sk-or-REPLACE_ME   # upstream key; clients never see it
-      timeout_seconds: 30
+      # Bumped by the management page after a store save so the host reloads and
+      # rebuilds the model catalog. Managed automatically; the value is ignored.
+      config_revision: 0
 
-      # Decision models: the id clients send -> the upstream id ("" = same id).
+      # ---- 0.3.x: providers, models and aliases live in the store file ----------
+      # The plugin keeps its own state in plugins/cpa-decision-state.json. Manage it
+      # from the plugin page (/v0/resource/plugins/decision/ui) or edit the file
+      # directly (the plugin reloads it on the next host config reload).
+      #
+      # Store file shape (JSON):
+      # {
+      #   "enabled": true,
+      #   "providers": [
+      #     {"id": "openrouter", "base_url": "https://openrouter.ai/api/v1/systemone",
+      #      "api_key": "sk-or-...", "timeout_seconds": 30, "priority": 10},
+      #     {"id": "typesafe", "base_url": "https://api.typesafe.ai/v1/systemone",
+      #      "api_key": "ts-...", "timeout_seconds": 30, "priority": 5}
+      #   ],
+      #   "models": [
+      #     {"id": "pplx-decider", "provider": "openrouter",
+      #      "upstream_id": "perplexity/pplx-decider-v1.3:free"},
+      #     {"id": "typesafe/jev-1.14", "provider": "typesafe", "upstream_id": ""}
+      #   ],
+      #   "aliases": [
+      #     {"id": "opus", "model": "pplx-decider"}
+      #   ]
+      # }
+      #
+      # Each model names exactly one provider; aliases are routing names and are not
+      # added to the model catalog. Provider priority orders them for display/sorting.
+
+      # ---- 0.2.x compatibility -------------------------------------------------
+      # A flat config is still accepted and seeds the store on first start. Once the
+      # store file exists it is authoritative; these keys are then ignored. This keeps
+      # an existing deployment working across the upgrade.
+      upstream_url: https://openrouter.ai/api/v1/systemone
+      api_key: sk-or-REPLACE_ME
+      timeout_seconds: 30
       models:
         pplx-decider: perplexity/pplx-decider-v1.3:free
         pplx-decider-flash: perplexity/pplx-decider-flash-v1.3:free
